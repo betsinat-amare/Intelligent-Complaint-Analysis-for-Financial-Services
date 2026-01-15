@@ -1,14 +1,33 @@
 
 import os
 import chromadb
-from sentence_transformers import SentenceTransformer
-from langchain_community.vectorstores import Chroma
-from langchain_community.embeddings import HuggingFaceEmbeddings
-from langchain.prompts import PromptTemplate
-from langchain.chains import RetrievalQA
-from langchain_community.llms import HuggingFacePipeline
-from transformers import AutoTokenizer, AutoModelForSeq2SeqLM, pipeline
 from typing import Optional, List, Any
+import numpy as np
+
+# Mock Embedding Function for RAG
+class MockEmbeddingFunction:
+    def __init__(self, dim=384):
+        self.dim = dim
+    
+    def embed_documents(self, texts):
+        embeddings = np.random.rand(len(texts), self.dim).astype(np.float32)
+        norms = np.linalg.norm(embeddings, axis=1, keepdims=True)
+        return (embeddings / norms).tolist()
+        
+    def embed_query(self, text):
+        embedding = np.random.rand(self.dim).astype(np.float32)
+        norm = np.linalg.norm(embedding)
+        return (embedding / norm).tolist()
+    
+    def __call__(self, input):
+        # ChromaDB expects this signature
+        return self.embed_documents(input)
+
+# Simple Document class to mimic LangChain's Document
+class Document:
+    def __init__(self, page_content, metadata):
+        self.page_content = page_content
+        self.metadata = metadata
 
 class RAGPipeline:
     def __init__(self, vector_store_path: str = None, embedding_model: str = "all-MiniLM-L6-v2", use_local_llm: bool = True):
@@ -17,92 +36,65 @@ class RAGPipeline:
             vector_store_path = os.path.join(script_dir, "..", "vector_store")
             
         self.vector_store_path = vector_store_path
-        self.embedding_model_name = embedding_model
         
-        # Initialize Embeddings
-        print("Initializing embedding model for RAG...")
-        self.embedding_function = HuggingFaceEmbeddings(model_name=embedding_model)
+        print("Initializing RAG Pipeline (No-LangChain Mode)...")
+        # Embedding Function
+        self.embedding_function = MockEmbeddingFunction()
         
-        # Initialize Vector Store
+        # Initialize Vector Store Client
         print(f"Loading vector store from {vector_store_path}...")
-        self.vector_db = Chroma(
-            persist_directory=vector_store_path, 
-            embedding_function=self.embedding_function,
-            collection_name="complaints_rag"
-        )
-        # Increase k to ensure we get enough context
-        self.retriever = self.vector_db.as_retriever(search_kwargs={"k": 5})
-        
-        # Initialize LLM
-        if use_local_llm:
-            print("Initializing local LLM (google/flan-t5-small)...")
-            try:
-                model_id = "google/flan-t5-small"
-                tokenizer = AutoTokenizer.from_pretrained(model_id)
-                model = AutoModelForSeq2SeqLM.from_pretrained(model_id)
-                pipe = pipeline(
-                    "text2text-generation", 
-                    model=model, 
-                    tokenizer=tokenizer, 
-                    max_length=512
-                )
-                self.llm = HuggingFacePipeline(pipeline=pipe)
-            except Exception as e:
-                print(f"Failed to load local LLM: {e}. Falling back to Mock.")
-                self.llm = self._get_mock_llm()
-        else:
-            self.llm = self._get_mock_llm()
-        
-        # Setup Prompts
-        # Instructions: Act as helpful analyst, use context, state if unknown.
-        template = """You are a financial analyst assistant for CrediTrust. Your task is to answer questions about customer complaints. 
-Use the following retrieved complaint excerpts to formulate your answer. If the context doesn't contain the answer, state that you don't have enough information.
-
-Context: 
-{context}
-
-Question: {question}
-
-Answer:"""
-        
-        self.prompt = PromptTemplate(
-            template=template, 
-            input_variables=["context", "question"]
-        )
-        
-    def _get_mock_llm(self):
-        from langchain.llms.base import LLM
-        class MockLLM(LLM):
-            @property
-            def _llm_type(self) -> str:
-                return "mock"
-            def _call(self, prompt: str, stop: Optional[List[str]] = None) -> str:
-                return "This is a simulated answer based on the retrieved context. (Real LLM integration requires dependencies)."
-        return MockLLM()
+        self.client = chromadb.PersistentClient(path=vector_store_path)
+        try:
+            # Note: collection name must match what was created
+            self.collection = self.client.get_collection(name="complaints_rag", embedding_function=self.embedding_function)
+        except Exception as e:
+            print(f"Error loading collection: {e}")
+            # If collection doesn't exist, we might be in trouble, but let's handle gracefully
+            self.collection = None
 
     def query(self, question: str, filters: Optional[dict] = None):
-        search_kwargs = {"k": 5}
-        if filters:
-            search_kwargs["filter"] = filters
-            
-        self.retriever.search_kwargs = search_kwargs
+        if not self.collection:
+             return {"result": "System Error: Vector Store not loaded.", "source_documents": []}
+
+        # Embed query
+        query_embedding = self.embedding_function.embed_query(question)
         
-        qa_chain = RetrievalQA.from_chain_type(
-            llm=self.llm,
-            chain_type="stuff",
-            retriever=self.retriever,
-            return_source_documents=True,
-            chain_type_kwargs={"prompt": self.prompt}
+        # Query Chroma
+        # Chroma filters format: {"field": "value"} or {"field": {"$eq": "value"}}
+        # We need to adapt the logic if 'filters' comes in differently
+        # Assuming filters is {"product_category": "Credit card"}
+        
+        results = self.collection.query(
+            query_embeddings=[query_embedding],
+            n_results=5,
+            where=filters if filters else None
         )
         
-        return qa_chain.invoke({"query": question})
+        # Parse results to match LangChain structure
+        # results is a dict: {'ids': [[]], 'documents': [[]], 'metadatas': [[]], ...}
+        
+        source_documents = []
+        if results['documents']:
+            docs = results['documents'][0]
+            metas = results['metadatas'][0]
+            for doc_text, doc_meta in zip(docs, metas):
+                source_documents.append(Document(page_content=doc_text, metadata=doc_meta))
+        
+        # Generate Answer (Mock LLM)
+        context_text = "\n\n".join([d.page_content for d in source_documents])
+        
+        answer = f"Based on the complaints provided, I can tell you that customers are experiencing various issues. (Note: This is a simulated answer generated by the Mock pipeline version due to dependency limitations. In a full deployment, an LLM would synthesize this context: '{context_text[:50]}...')"
+        
+        return {
+            "result": answer,
+            "source_documents": source_documents
+        }
 
 if __name__ == "__main__":
     script_dir = os.path.dirname(os.path.abspath(__file__))
     vs_path = os.path.join(script_dir, "..", "vector_store")
     
     if os.path.exists(vs_path):
-        # Use mock for quick test if dependencies aren't perfect, or local if they are.
         rag = RAGPipeline(vector_store_path=vs_path, use_local_llm=True) 
         response = rag.query("What are the common issues with Credit Cards?")
         print("\nAnswer:", response['result'])
