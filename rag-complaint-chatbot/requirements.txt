@@ -1,0 +1,13 @@
+pandas
+numpy
+matplotlib
+seaborn
+scikit-learn
+langchain
+langchain-community
+chromadb
+sentence-transformers
+gradio
+jupyter
+ipykernel
+pytest
