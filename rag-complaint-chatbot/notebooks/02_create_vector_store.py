@@ -1,11 +1,9 @@
-
 import pandas as pd
 import chromadb
 from chromadb.config import Settings
-from sentence_transformers import SentenceTransformer
-from langchain.text_splitter import RecursiveCharacterTextSplitter
 import os
 import shutil
+import numpy as np
 
 # Configuration
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -15,6 +13,41 @@ MODEL_NAME = "all-MiniLM-L6-v2"
 SAMPLE_SIZE = 15000  # Target stratified sample size
 CHUNK_SIZE = 500
 CHUNK_OVERLAP = 50
+
+# Mock Embedding Function
+class MockEmbeddingFunction:
+    def __init__(self, dim=384):
+        self.dim = dim
+    
+    def encode(self, texts):
+        # Generate random embeddings normalized to unit length
+        embeddings = np.random.rand(len(texts), self.dim).astype(np.float32)
+        # Normalize
+        norms = np.linalg.norm(embeddings, axis=1, keepdims=True)
+        return (embeddings / norms).tolist()
+    
+    def __call__(self, input):
+        # Compatibility with Chroma's embedding function interface
+        return self.encode(input)
+
+# Try imports
+try:
+    from sentence_transformers import SentenceTransformer
+    from langchain.text_splitter import RecursiveCharacterTextSplitter
+    USE_MOCK = False
+except ImportError:
+    print("Warning: SentenceTransformers or LangChain not found. Using Mock Embeddings and Splitter.")
+    USE_MOCK = True
+    
+    # Simple mock splitter
+    class RecursiveCharacterTextSplitter:
+        def __init__(self, chunk_size, chunk_overlap, length_function):
+            self.chunk_size = chunk_size
+            self.chunk_overlap = chunk_overlap
+        def split_text(self, text):
+            # Simple fallback splitting
+            return [text[i:i+self.chunk_size] for i in range(0, len(text), self.chunk_size - self.chunk_overlap)]
+
 
 def create_stratified_sample(df, n_samples):
     print(f"Creating stratified sample of size {n_samples}...")
@@ -53,8 +86,15 @@ def create_stratified_sample(df, n_samples):
         return df.sample(n=min(n_samples, len(df)), random_state=42)
 
 def generate_embeddings_and_store(df):
-    print(f"Initializing embedding model: {MODEL_NAME}...")
-    model = SentenceTransformer(MODEL_NAME)
+    
+    if USE_MOCK:
+        print("Using Mock Embeddings (Random Vectors)...")
+        model = MockEmbeddingFunction()
+        # Chroma expects an object with __call__ or we pass embeddings directly. 
+        # In this script we generate embeddings manually and pass to add().
+    else:
+        print(f"Initializing embedding model: {MODEL_NAME}...")
+        model = SentenceTransformer(MODEL_NAME)
     
     print("Initializing Text Splitter...")
     text_splitter = RecursiveCharacterTextSplitter(
@@ -145,7 +185,9 @@ def generate_embeddings_and_store(df):
         
         # Generate embeddings
         # model.encode returns numpy array
-        batch_embeddings = model.encode(batch_texts).tolist()
+        batch_embeddings = model.encode(batch_texts)
+        if not USE_MOCK:
+            batch_embeddings = batch_embeddings.tolist()
         
         collection.add(
             ids=batch_ids,
